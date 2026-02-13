@@ -20,6 +20,13 @@ from numba import njit, prange, objmode
 from numba import cuda
 from numba.cuda.random import create_xoroshiro128p_states, xoroshiro128p_uniform_float64
 
+# # Workaround for PTX version mismatch between Numba's bundled CUDA toolkit and system CUDA driver
+# _orig_ctypes_add_ptx = cuda.cudadrv.driver.CtypesLinker.add_ptx
+# def _patched_ctypes_add_ptx(self, ptx, name='<unnamed>'):
+#     ptx = ptx.replace(b'.version 8.5', b'.version 8.0', 1)
+#     return _orig_ctypes_add_ptx(self, ptx, name)
+# cuda.cudadrv.driver.CtypesLinker.add_ptx = _patched_ctypes_add_ptx
+
 
 @njit(parallel = False)
 def distance_mat(X,Y):
@@ -583,7 +590,7 @@ def big_means_hybrid(points, n_centers = 3, sample_size = 100, max_iter1 = 10000
 
 
 @cuda.jit(device=True)
-def _cuda_kmeans_pp(points, sample_indices, sample_size, n_features,
+def _cuda_kmeans_pp(sample_data, sample_size, n_features,
                     centers, n_centers, n_candidates,
                     t, closest_dist_sq, temp_dists, rng_states):
     n_degenerate = 0
@@ -597,29 +604,26 @@ def _cuda_kmeans_pp(points, sample_indices, sample_size, n_features,
         idx = int(xoroshiro128p_uniform_float64(rng_states, t) * sample_size)
         if idx >= sample_size:
             idx = sample_size - 1
-        point_idx = sample_indices[t, idx]
         for c in range(n_centers):
             if math.isnan(centers[t, c, 0]):
                 for f in range(n_features):
-                    centers[t, c, f] = points[point_idx, f]
+                    centers[t, c, f] = sample_data[t, idx, f]
                 break
         for i in range(sample_size):
-            pi = sample_indices[t, i]
             d = 0.0
             for f in range(n_features):
-                diff = points[pi, f] - points[point_idx, f]
+                diff = sample_data[t, i, f] - sample_data[t, idx, f]
                 d += diff * diff
             closest_dist_sq[t, i] = d
         n_degenerate -= 1
     else:
         for i in range(sample_size):
-            pi = sample_indices[t, i]
             min_d = 1e300
             for c in range(n_centers):
                 if not math.isnan(centers[t, c, 0]):
                     d = 0.0
                     for f in range(n_features):
-                        diff = points[pi, f] - centers[t, c, f]
+                        diff = sample_data[t, i, f] - centers[t, c, f]
                         d += diff * diff
                     if d < min_d:
                         min_d = d
@@ -631,7 +635,7 @@ def _cuda_kmeans_pp(points, sample_indices, sample_size, n_features,
         if current_pot <= 0.0:
             break
         best_pot = 1e300
-        best_point_idx = sample_indices[t, 0]
+        best_sample_idx = 0
         for cand in range(n_candidates):
             rand_val = xoroshiro128p_uniform_float64(rng_states, t) * current_pot
             selected = sample_size - 1
@@ -641,13 +645,11 @@ def _cuda_kmeans_pp(points, sample_indices, sample_size, n_features,
                 if cumsum > rand_val:
                     selected = i
                     break
-            cand_point_idx = sample_indices[t, selected]
             cand_pot = 0.0
             for i in range(sample_size):
-                pi = sample_indices[t, i]
                 d = 0.0
                 for f in range(n_features):
-                    diff = points[pi, f] - points[cand_point_idx, f]
+                    diff = sample_data[t, i, f] - sample_data[t, selected, f]
                     d += diff * diff
                 if d < closest_dist_sq[t, i]:
                     d_min = d
@@ -657,24 +659,23 @@ def _cuda_kmeans_pp(points, sample_indices, sample_size, n_features,
                 cand_pot += d_min
             if cand_pot < best_pot:
                 best_pot = cand_pot
-                best_point_idx = cand_point_idx
+                best_sample_idx = selected
         for i in range(sample_size):
-            pi = sample_indices[t, i]
             d = 0.0
             for f in range(n_features):
-                diff = points[pi, f] - points[best_point_idx, f]
+                diff = sample_data[t, i, f] - sample_data[t, best_sample_idx, f]
                 d += diff * diff
             if d < closest_dist_sq[t, i]:
                 closest_dist_sq[t, i] = d
         for c in range(n_centers):
             if math.isnan(centers[t, c, 0]):
                 for f in range(n_features):
-                    centers[t, c, f] = points[best_point_idx, f]
+                    centers[t, c, f] = sample_data[t, best_sample_idx, f]
                 break
 
 
 @cuda.jit(device=True)
-def _cuda_kmeans(points, sample_indices, sample_size, n_features,
+def _cuda_kmeans(sample_data, sample_size, n_features,
                  centers, n_centers, t,
                  max_iters, tol,
                  center_sums, center_counts, assignment):
@@ -687,14 +688,13 @@ def _cuda_kmeans(points, sample_indices, sample_size, n_features,
         f = 0.0
         n_changed = 0
         for i in range(sample_size):
-            pi = sample_indices[t, i]
             min_d = 1e300
             min_ind = -1
             for c in range(n_centers):
                 if not math.isnan(centers[t, c, 0]):
                     d = 0.0
                     for feat in range(n_features):
-                        diff = points[pi, feat] - centers[t, c, feat]
+                        diff = sample_data[t, i, feat] - centers[t, c, feat]
                         d += diff * diff
                     if d < min_d:
                         min_d = d
@@ -717,11 +717,10 @@ def _cuda_kmeans(points, sample_indices, sample_size, n_features,
                 center_sums[t, c, feat] = 0.0
                 centers[t, c, feat] = math.nan
         for i in range(sample_size):
-            pi = sample_indices[t, i]
             ci = assignment[t, i]
             if ci > -1:
                 for feat in range(n_features):
-                    center_sums[t, ci, feat] += points[pi, feat]
+                    center_sums[t, ci, feat] += sample_data[t, i, feat]
                 center_counts[t, ci] += 1.0
         for c in range(n_centers):
             if center_counts[t, c] > 0.0:
@@ -736,7 +735,7 @@ def _big_means_cuda_kernel(points, n_points, n_features, n_centers, sample_size,
                            centers, objectives, n_iters_out, best_iter_out,
                            new_centers, center_sums, center_counts,
                            assignment, closest_dist_sq, temp_dists,
-                           sample_indices, rng_states):
+                           sample_data, rng_states):
     t = cuda.grid(1)
     if t >= objectives.shape[0]:
         return
@@ -751,16 +750,17 @@ def _big_means_cuda_kernel(points, n_points, n_features, n_centers, sample_size,
             idx = int(xoroshiro128p_uniform_float64(rng_states, t) * n_points)
             if idx >= n_points:
                 idx = n_points - 1
-            sample_indices[t, i] = idx
+            for f in range(n_features):
+                sample_data[t, i, f] = points[idx, f]
         for c in range(n_centers):
             for f in range(n_features):
                 new_centers[t, c, f] = centers[t, c, f]
         for i in range(sample_size):
             assignment[t, i] = -1
-        _cuda_kmeans_pp(points, sample_indices, sample_size, n_features,
+        _cuda_kmeans_pp(sample_data, sample_size, n_features,
                         new_centers, n_centers, n_candidates,
                         t, closest_dist_sq, temp_dists, rng_states)
-        new_objective = _cuda_kmeans(points, sample_indices, sample_size, n_features,
+        new_objective = _cuda_kmeans(sample_data, sample_size, n_features,
                                      new_centers, n_centers, t,
                                      local_max_iters, local_tol,
                                      center_sums, center_counts, assignment)
@@ -807,17 +807,19 @@ def big_means_competitive_cuda(points, n_centers=3, sample_size=100, max_iter=10
     d_assignment = cuda.device_array((n_workers, sample_size), dtype=np.int64)
     d_closest_dist_sq = cuda.device_array((n_workers, sample_size), dtype=np.float64)
     d_temp_dists = cuda.device_array((n_workers, sample_size), dtype=np.float64)
-    d_sample_indices = cuda.device_array((n_workers, sample_size), dtype=np.int64)
-    rng_states = create_xoroshiro128p_states(n_workers, seed=np.random.randint(0, 2**63 - 1))
+    d_sample_data = cuda.device_array((n_workers, sample_size, n_features), dtype=np.float64)
+    rng_states = create_xoroshiro128p_states(n_workers, seed=np.random.randint(0, 2**31))
 
-    blocks = math.ceil(n_workers / threads_per_block)
-    _big_means_cuda_kernel[blocks, threads_per_block](
+    # blocks = math.ceil(n_workers / threads_per_block)
+    # _big_means_cuda_kernel[blocks, threads_per_block](
+    # Each worker = one block (blockDim=1) to avoid warp divergence in sequential code
+    _big_means_cuda_kernel[n_workers, 1](
         d_points, n_points, n_features, n_centers, sample_size,
         iters_per_worker, local_max_iters, local_tol, n_candidates,
         d_centers, d_objectives, d_n_iters, d_best_iters,
         d_new_centers, d_center_sums, d_center_counts,
         d_assignment, d_closest_dist_sq, d_temp_dists,
-        d_sample_indices, rng_states)
+        d_sample_data, rng_states)
     cuda.synchronize()
 
     centers_all = d_centers.copy_to_host()
@@ -834,7 +836,13 @@ def big_means_competitive_cuda(points, n_centers=3, sample_size=100, max_iter=10
     if printing:
         print('%-30f%-15i%-15.2f' % (objectives_all[best_ind], total_iters, gpu_time))
 
-    # When 'max_iters = 0' is used for kmeans, only the assignment step will be performed
-    full_objective, _, assignment, num_dists = kmeans_parallel(points, final_centers, 0, 0.0, True)
+    # # When 'max_iters = 0' is used for kmeans, only the assignment step will be performed
+    # full_objective, _, assignment, num_dists = kmeans_parallel(points, final_centers, 0, 0.0, True)
+    # Full-dataset assignment (vectorized numpy, avoids Numba JIT issues after CUDA)
+    pts = np.ascontiguousarray(points, dtype=np.float64)
+    dists = np.sum(pts ** 2, axis=1, keepdims=True) + np.sum(final_centers ** 2, axis=1) - 2.0 * (pts @ final_centers.T)
+    assignment = np.argmin(dists, axis=1).astype(np.int64)
+    full_objective = float(np.sum(np.min(dists, axis=1)))
+    num_dists = n_points * n_centers
 
     return final_centers, full_objective, assignment, total_iters, best_n_iter, gpu_time, num_dists
